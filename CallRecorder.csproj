@@ -26,6 +26,7 @@
     <None Update="appsettings.json">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </None>
+    <EmbeddedResource Include="Resources\test_ja.wav" />
   </ItemGroup>
 
 </Project>

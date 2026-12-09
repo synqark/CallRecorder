@@ -1,9 +1,11 @@
 using System.Diagnostics;
+using CallRecorder.Forms;
 using CallRecorder.Models;
 using CallRecorder.Services;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
 namespace CallRecorder;
@@ -22,12 +24,19 @@ internal static class Program
 
         ApplicationConfiguration.Initialize();
 
+        var logDirectory = Path.Combine(AppContext.BaseDirectory, "logs");
+
         // Generic Hostの構築（DI・設定・バックグラウンドサービス管理）
         var host = Host.CreateDefaultBuilder(args)
             .ConfigureAppConfiguration((context, config) =>
             {
                 config.SetBasePath(AppContext.BaseDirectory);
                 config.AddJsonFile("appsettings.json", optional: false, reloadOnChange: true);
+            })
+            .ConfigureLogging(logging =>
+            {
+                logging.SetMinimumLevel(LogLevel.Debug);
+                logging.AddProvider(new FileLoggerProvider(logDirectory));
             })
             .ConfigureServices((context, services) =>
             {
@@ -37,6 +46,7 @@ internal static class Program
 
                 // HTTPクライアント（Whisper送信用）
                 services.AddHttpClient("WhisperClient");
+                services.AddSingleton<WhisperApiClient>();
 
                 // 状態管理・キュー・バックグラウンドサービス
                 services.AddSingleton<AppStatusService>();
@@ -50,7 +60,7 @@ internal static class Program
         host.Start();
 
         // タスクトレイ常駐コンテキストでUIスレッドを実行
-        Application.Run(new TrayApplicationContext(host));
+        Application.Run(new TrayApplicationContext(host, logDirectory));
     }
 }
 
@@ -62,16 +72,19 @@ public class TrayApplicationContext : ApplicationContext
     private const int MaxNotifyIconTextLength = 63;
 
     private readonly IHost _host;
+    private readonly string _logDirectory;
     private readonly AppStatusService _statusService;
     private readonly IOptionsMonitor<RecorderConfig> _recorderConfigMonitor;
     private readonly Control _uiInvoker;
     private readonly NotifyIcon _trayIcon;
     private readonly ToolStripItem _statusMenuItem;
+    private SettingsForm? _settingsForm;
     private bool _isExiting;
 
-    public TrayApplicationContext(IHost host)
+    public TrayApplicationContext(IHost host, string logDirectory)
     {
         _host = host;
+        _logDirectory = logDirectory;
         _statusService = host.Services.GetRequiredService<AppStatusService>();
         _recorderConfigMonitor = host.Services.GetRequiredService<IOptionsMonitor<RecorderConfig>>();
 
@@ -83,7 +96,10 @@ public class TrayApplicationContext : ApplicationContext
         var contextMenu = new ContextMenuStrip();
         _statusMenuItem = contextMenu.Items.Add($"ステータス: {initialStatus}", null, null);
         _statusMenuItem.Enabled = false;
+        contextMenu.Items.Add(new ToolStripSeparator());
+        contextMenu.Items.Add("設定...", null, OnOpenSettings);
         contextMenu.Items.Add("録音フォルダを開く", null, OnOpenRecordingsFolder);
+        contextMenu.Items.Add("ログフォルダを開く", null, OnOpenLogsFolder);
         contextMenu.Items.Add(new ToolStripSeparator());
         contextMenu.Items.Add("終了", null, OnExit);
 
@@ -95,6 +111,7 @@ public class TrayApplicationContext : ApplicationContext
             ContextMenuStrip = contextMenu,
             Visible = true
         };
+        _trayIcon.DoubleClick += OnOpenSettings;
 
         _statusService.StatusChanged += OnStatusChanged;
     }
@@ -131,13 +148,51 @@ public class TrayApplicationContext : ApplicationContext
         _trayIcon.Text = TruncateNotifyText($"CallRecorder - {status}");
     }
 
+    private void OnOpenSettings(object? sender, EventArgs e)
+    {
+        if (_isExiting)
+        {
+            return;
+        }
+
+        if (_settingsForm is { IsDisposed: false })
+        {
+            if (_settingsForm.WindowState == FormWindowState.Minimized)
+            {
+                _settingsForm.WindowState = FormWindowState.Normal;
+            }
+            _settingsForm.Activate();
+            return;
+        }
+
+        var settingsPath = Path.Combine(AppContext.BaseDirectory, "appsettings.json");
+        _settingsForm = new SettingsForm(
+            settingsPath,
+            _recorderConfigMonitor,
+            _host.Services.GetRequiredService<IOptionsMonitor<WhisperConfig>>(),
+            _host.Services.GetRequiredService<WhisperApiClient>(),
+            _host.Services.GetRequiredService<ILogger<SettingsForm>>());
+        _settingsForm.FormClosed += (_, _) => _settingsForm = null;
+        _settingsForm.Show();
+    }
+
     private void OnOpenRecordingsFolder(object? sender, EventArgs e)
+    {
+        var outputDir = _recorderConfigMonitor.CurrentValue.ResolveOutputDirectory();
+        OpenFolderInExplorer(outputDir, "録音フォルダ");
+    }
+
+    private void OnOpenLogsFolder(object? sender, EventArgs e)
+    {
+        OpenFolderInExplorer(_logDirectory, "ログフォルダ");
+    }
+
+    private static void OpenFolderInExplorer(string path, string label)
     {
         try
         {
-            var outputDir = _recorderConfigMonitor.CurrentValue.ResolveOutputDirectory();
-            Directory.CreateDirectory(outputDir);
-            Process.Start(new ProcessStartInfo("explorer.exe", outputDir)
+            Directory.CreateDirectory(path);
+            Process.Start(new ProcessStartInfo("explorer.exe", path)
             {
                 UseShellExecute = true
             });
@@ -145,7 +200,7 @@ public class TrayApplicationContext : ApplicationContext
         catch (Exception ex)
         {
             MessageBox.Show(
-                $"録音フォルダを開けませんでした:\n{ex.Message}",
+                $"{label}を開けませんでした:\n{ex.Message}",
                 "CallRecorder",
                 MessageBoxButtons.OK,
                 MessageBoxIcon.Warning);
@@ -161,6 +216,14 @@ public class TrayApplicationContext : ApplicationContext
 
         _isExiting = true;
         _statusService.StatusChanged -= OnStatusChanged;
+        _trayIcon.DoubleClick -= OnOpenSettings;
+
+        if (_settingsForm is { IsDisposed: false })
+        {
+            _settingsForm.Close();
+            _settingsForm.Dispose();
+            _settingsForm = null;
+        }
 
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
@@ -183,6 +246,8 @@ public class TrayApplicationContext : ApplicationContext
         if (disposing)
         {
             _statusService.StatusChanged -= OnStatusChanged;
+            _trayIcon.DoubleClick -= OnOpenSettings;
+            _settingsForm?.Dispose();
             _trayIcon.Dispose();
             _uiInvoker.Dispose();
         }

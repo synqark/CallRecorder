@@ -13,6 +13,7 @@ appsettings.*.json
 # -----------------------------------------
 recordings/
 *.wav
+!Resources/test_ja.wav
 *.mp3
 *.m4a
 *.flac

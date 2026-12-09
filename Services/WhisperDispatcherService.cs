@@ -1,5 +1,3 @@
-using System.Net;
-using System.Net.Http.Headers;
 using System.Text;
 using CallRecorder.Models;
 using CallRecorder.Utils;
@@ -17,7 +15,7 @@ public sealed class WhisperDispatcherService : BackgroundService
     private const long WavHeaderBytes = 44;
     private static readonly int[] RetryDelaysSeconds = [5, 15, 45];
 
-    private readonly IHttpClientFactory _httpClientFactory;
+    private readonly WhisperApiClient _apiClient;
     private readonly IOptionsMonitor<WhisperConfig> _whisperConfigMonitor;
     private readonly IOptionsMonitor<RecorderConfig> _recorderConfigMonitor;
     private readonly RecordingQueue _queue;
@@ -25,14 +23,14 @@ public sealed class WhisperDispatcherService : BackgroundService
     private readonly ILogger<WhisperDispatcherService> _logger;
 
     public WhisperDispatcherService(
-        IHttpClientFactory httpClientFactory,
+        WhisperApiClient apiClient,
         IOptionsMonitor<WhisperConfig> whisperConfigMonitor,
         IOptionsMonitor<RecorderConfig> recorderConfigMonitor,
         RecordingQueue queue,
         AppStatusService statusService,
         ILogger<WhisperDispatcherService> logger)
     {
-        _httpClientFactory = httpClientFactory;
+        _apiClient = apiClient;
         _whisperConfigMonitor = whisperConfigMonitor;
         _recorderConfigMonitor = recorderConfigMonitor;
         _queue = queue;
@@ -201,17 +199,30 @@ public sealed class WhisperDispatcherService : BackgroundService
             return;
         }
 
-        if (recorderConfig.SilenceRmsThreshold > 0
-            && TryCheckSilence(filePath, recorderConfig.SilenceRmsThreshold, out var maxWindowRms))
+        double maxWindowRms = 0d;
+        if (recorderConfig.SilenceRmsThreshold > 0)
         {
-            _logger.LogInformation(
-                "無音ファイルと判定されたため (MaxRMS={MaxRms:F6} < {Threshold:F6}) アップロードをスキップします: {FilePath}",
-                maxWindowRms,
-                recorderConfig.SilenceRmsThreshold,
-                filePath);
-            DeleteFileIfConfigured(filePath, recorderConfig);
-            return;
+            var isSilent = TryCheckSilence(filePath, recorderConfig.SilenceRmsThreshold, out maxWindowRms);
+            if (isSilent)
+            {
+                _logger.LogInformation(
+                    "無音ファイルと判定されたため (Size={Length} bytes, MaxRMS={MaxRms:F6} < {Threshold:F6}) アップロードをスキップします: {FilePath}",
+                    fileInfo.Length,
+                    maxWindowRms,
+                    recorderConfig.SilenceRmsThreshold,
+                    filePath);
+                DeleteFileIfConfigured(filePath, recorderConfig);
+                return;
+            }
         }
+
+        _logger.LogInformation(
+            "Whisper 送信開始 ({Track}): {FileName} ({Length} bytes, MaxRMS={MaxRms:F6}) -> {Endpoint}",
+            trackLabel,
+            fileInfo.Name,
+            fileInfo.Length,
+            maxWindowRms,
+            whisperConfig.EndpointUrl);
 
         var succeeded = await UploadWithRetryAsync(filePath, trackLabel, whisperConfig, stoppingToken)
             .ConfigureAwait(false);
@@ -260,96 +271,54 @@ public sealed class WhisperDispatcherService : BackgroundService
         WhisperConfig whisperConfig,
         CancellationToken stoppingToken)
     {
-        using var client = _httpClientFactory.CreateClient("WhisperClient");
-        client.Timeout = Timeout.InfiniteTimeSpan;
-
-        var timeout = TimeSpan.FromSeconds(Math.Max(10, whisperConfig.TimeoutSeconds));
         var fileName = Path.GetFileName(filePath);
+        var maxAttempts = RetryDelaysSeconds.Length + 1;
 
         for (var attempt = 0; attempt <= RetryDelaysSeconds.Length; attempt++)
         {
             stoppingToken.ThrowIfCancellationRequested();
 
-            using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
-            attemptCts.CancelAfter(timeout);
+            using var fileStream = new FileStream(
+                filePath,
+                FileMode.Open,
+                FileAccess.Read,
+                FileShare.Read);
 
-            try
+            var result = await _apiClient.TranscribeAsync(fileStream, fileName, whisperConfig, stoppingToken)
+                .ConfigureAwait(false);
+
+            if (result.IsSuccess)
             {
-                using var fileStream = new FileStream(
-                    filePath,
-                    FileMode.Open,
-                    FileAccess.Read,
-                    FileShare.Read);
-
-                using var form = new MultipartFormDataContent();
-                using var fileContent = new StreamContent(fileStream);
-                fileContent.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
-                form.Add(fileContent, "file", fileName);
-
-                var model = string.IsNullOrWhiteSpace(whisperConfig.Model) ? "whisper-1" : whisperConfig.Model;
-                form.Add(new StringContent(model), "model");
-
-                if (!string.IsNullOrWhiteSpace(whisperConfig.Language))
-                {
-                    form.Add(new StringContent(whisperConfig.Language), "language");
-                }
-
-                using var request = new HttpRequestMessage(HttpMethod.Post, whisperConfig.EndpointUrl)
-                {
-                    Content = form
-                };
-
-                if (!string.IsNullOrWhiteSpace(whisperConfig.ApiKey))
-                {
-                    request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", whisperConfig.ApiKey);
-                }
-
-                using var response = await client.SendAsync(request, attemptCts.Token).ConfigureAwait(false);
-                var responseBody = await response.Content.ReadAsStringAsync(attemptCts.Token).ConfigureAwait(false);
-
-                if (response.IsSuccessStatusCode)
-                {
-                    await SaveTranscriptAsync(filePath, responseBody, stoppingToken).ConfigureAwait(false);
-                    _logger.LogInformation(
-                        "Whisper 送信成功 ({Track}): {FileName}",
-                        trackLabel,
-                        fileName);
-                    return true;
-                }
-
-                var isRetryableStatus = (int)response.StatusCode >= 500
-                    || response.StatusCode == HttpStatusCode.TooManyRequests;
-
-                if (!isRetryableStatus)
-                {
-                    _logger.LogError(
-                        "Whisper 送信がクライアントエラーで失敗しました ({StatusCode}): {FileName}, Body={Body}",
-                        (int)response.StatusCode,
-                        fileName,
-                        Truncate(responseBody, 500));
-                    return false;
-                }
-
-                _logger.LogWarning(
-                    "Whisper 送信で一時エラー ({StatusCode}) が発生しました (試行 {Attempt}/{MaxAttempts}): {FileName}",
-                    (int)response.StatusCode,
-                    attempt + 1,
-                    RetryDelaysSeconds.Length + 1,
-                    fileName);
+                await SaveTranscriptAsync(filePath, result.ResponseBody, stoppingToken).ConfigureAwait(false);
+                _logger.LogInformation(
+                    "Whisper 送信成功 ({Track}): {FileName} (Status={StatusCode}, {ElapsedMs:F0}ms, Response={Preview})",
+                    trackLabel,
+                    fileName,
+                    (int)(result.StatusCode ?? 0),
+                    result.Elapsed.TotalMilliseconds,
+                    Truncate(result.ResponseBody, 200));
+                return true;
             }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+
+            if (!result.IsRetryable)
             {
-                throw;
+                _logger.LogError(
+                    result.Exception,
+                    "Whisper 送信が回復不能エラーで失敗しました (Status={StatusCode}): {FileName}, Body={Body}",
+                    result.StatusCode.HasValue ? (int)result.StatusCode.Value : -1,
+                    fileName,
+                    Truncate(result.ResponseBody, 500));
+                return false;
             }
-            catch (Exception ex) when (ex is HttpRequestException || ex is OperationCanceledException)
-            {
-                _logger.LogWarning(
-                    ex,
-                    "Whisper 送信中に通信エラーまたはタイムアウトが発生しました (試行 {Attempt}/{MaxAttempts}): {FileName}",
-                    attempt + 1,
-                    RetryDelaysSeconds.Length + 1,
-                    fileName);
-            }
+
+            _logger.LogWarning(
+                result.Exception,
+                "Whisper 送信で一時エラーが発生しました (試行 {Attempt}/{MaxAttempts}, Status={StatusCode}): {FileName}, Body={Body}",
+                attempt + 1,
+                maxAttempts,
+                result.StatusCode.HasValue ? (int)result.StatusCode.Value : -1,
+                fileName,
+                Truncate(result.ResponseBody, 300));
 
             if (attempt < RetryDelaysSeconds.Length)
             {

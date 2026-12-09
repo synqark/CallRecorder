@@ -2,6 +2,7 @@ using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
 using CallRecorder.Models;
+using CallRecorder.Utils;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -45,6 +46,8 @@ public sealed class WhisperDispatcherService : BackgroundService
 
         try
         {
+            await EnqueuePendingLocalFilesAsync(stoppingToken).ConfigureAwait(false);
+
             await foreach (var job in _queue.ReadAllAsync(stoppingToken).ConfigureAwait(false))
             {
                 _statusService.IncrementUploading();
@@ -74,6 +77,86 @@ public sealed class WhisperDispatcherService : BackgroundService
         _logger.LogInformation("Whisper ディスパッチサービスを停止しました。");
     }
 
+    private async Task EnqueuePendingLocalFilesAsync(CancellationToken stoppingToken)
+    {
+        var outputDir = _recorderConfigMonitor.CurrentValue.ResolveOutputDirectory();
+        if (!Directory.Exists(outputDir))
+        {
+            return;
+        }
+
+        var wavFiles = Directory
+            .EnumerateFiles(outputDir, "*.wav", SearchOption.TopDirectoryOnly)
+            .OrderBy(File.GetCreationTimeUtc)
+            .ThenBy(path => path, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (wavFiles.Count == 0)
+        {
+            return;
+        }
+
+        var grouped = new Dictionary<string, (string? MicPath, string? AppPath)>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var file in wavFiles)
+        {
+            stoppingToken.ThrowIfCancellationRequested();
+
+            var transcriptPath = GetTranscriptPath(file);
+            if (File.Exists(transcriptPath))
+            {
+                continue;
+            }
+
+            if (IsFileLocked(file))
+            {
+                continue;
+            }
+
+            var baseName = Path.GetFileNameWithoutExtension(file);
+            if (baseName.EndsWith("_mic", StringComparison.OrdinalIgnoreCase))
+            {
+                var key = baseName[..^4];
+                grouped.TryGetValue(key, out var pair);
+                grouped[key] = (file, pair.AppPath);
+            }
+            else if (baseName.EndsWith("_app", StringComparison.OrdinalIgnoreCase))
+            {
+                var key = baseName[..^4];
+                grouped.TryGetValue(key, out var pair);
+                grouped[key] = (pair.MicPath, file);
+            }
+            else
+            {
+                grouped[file] = (file, null);
+            }
+        }
+
+        var recoveredCount = 0;
+        foreach (var (key, (micPath, appPath)) in grouped)
+        {
+            var samplePath = micPath ?? appPath!;
+            var timestamp = File.GetLastWriteTimeUtc(samplePath);
+            var sessionId = Path.GetFileNameWithoutExtension(key);
+
+            var job = new RecordingJob(
+                sessionId,
+                "recovered",
+                timestamp,
+                timestamp,
+                micPath ?? string.Empty,
+                appPath ?? string.Empty);
+
+            await _queue.EnqueueAsync(job, stoppingToken).ConfigureAwait(false);
+            recoveredCount++;
+        }
+
+        if (recoveredCount > 0)
+        {
+            _logger.LogInformation("起動時スキャンにより未送信セッションを {Count} 件再キューイングしました。", recoveredCount);
+        }
+    }
+
     private async Task ProcessJobAsync(RecordingJob job, CancellationToken stoppingToken)
     {
         var whisperConfig = _whisperConfigMonitor.CurrentValue;
@@ -90,7 +173,7 @@ public sealed class WhisperDispatcherService : BackgroundService
         await UploadTrackIfValidAsync(job.MicAudioPath, "mic", whisperConfig, recorderConfig, stoppingToken)
             .ConfigureAwait(false);
 
-        await UploadTrackIfValidAsync(job.RemoteAudioPath, "remote", whisperConfig, recorderConfig, stoppingToken)
+        await UploadTrackIfValidAsync(job.AppAudioPath, "app", whisperConfig, recorderConfig, stoppingToken)
             .ConfigureAwait(false);
     }
 
@@ -101,7 +184,7 @@ public sealed class WhisperDispatcherService : BackgroundService
         RecorderConfig recorderConfig,
         CancellationToken stoppingToken)
     {
-        if (!File.Exists(filePath))
+        if (string.IsNullOrWhiteSpace(filePath) || !File.Exists(filePath))
         {
             _logger.LogDebug("録音ファイルが存在しないためスキップします: {FilePath}", filePath);
             return;
@@ -114,23 +197,60 @@ public sealed class WhisperDispatcherService : BackgroundService
                 "音声データが含まれていないため ({Length} bytes) アップロードをスキップします: {FilePath}",
                 fileInfo.Length,
                 filePath);
+            DeleteFileIfConfigured(filePath, recorderConfig);
+            return;
+        }
+
+        if (recorderConfig.SilenceRmsThreshold > 0
+            && TryCheckSilence(filePath, recorderConfig.SilenceRmsThreshold, out var maxWindowRms))
+        {
+            _logger.LogInformation(
+                "無音ファイルと判定されたため (MaxRMS={MaxRms:F6} < {Threshold:F6}) アップロードをスキップします: {FilePath}",
+                maxWindowRms,
+                recorderConfig.SilenceRmsThreshold,
+                filePath);
+            DeleteFileIfConfigured(filePath, recorderConfig);
             return;
         }
 
         var succeeded = await UploadWithRetryAsync(filePath, trackLabel, whisperConfig, stoppingToken)
             .ConfigureAwait(false);
 
-        if (succeeded && recorderConfig.DeleteAfterUpload)
+        if (succeeded)
         {
-            try
-            {
-                File.Delete(filePath);
-                _logger.LogInformation("送信完了後にローカルWAVを削除しました: {FilePath}", filePath);
-            }
-            catch (Exception ex)
-            {
-                _logger.LogWarning(ex, "ローカルWAVの削除に失敗しました: {FilePath}", filePath);
-            }
+            DeleteFileIfConfigured(filePath, recorderConfig);
+        }
+    }
+
+    private bool TryCheckSilence(string filePath, double threshold, out double maxWindowRms)
+    {
+        try
+        {
+            return AudioSilenceDetector.IsSilentWav(filePath, threshold, out maxWindowRms);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "WAV の無音チェック中にエラーが発生したため、送信処理を継続します: {FilePath}", filePath);
+            maxWindowRms = 0d;
+            return false;
+        }
+    }
+
+    private void DeleteFileIfConfigured(string filePath, RecorderConfig recorderConfig)
+    {
+        if (!recorderConfig.DeleteAfterUpload)
+        {
+            return;
+        }
+
+        try
+        {
+            File.Delete(filePath);
+            _logger.LogInformation("ローカルWAVを削除しました: {FilePath}", filePath);
+        }
+        catch (Exception ex)
+        {
+            _logger.LogWarning(ex, "ローカルWAVの削除に失敗しました: {FilePath}", filePath);
         }
     }
 
@@ -254,15 +374,33 @@ public sealed class WhisperDispatcherService : BackgroundService
             return;
         }
 
-        var dir = Path.GetDirectoryName(wavFilePath) ?? AppContext.BaseDirectory;
-        var baseName = Path.GetFileNameWithoutExtension(wavFilePath);
-        var transcriptPath = Path.Combine(dir, $"{baseName}_transcript.txt");
+        var transcriptPath = GetTranscriptPath(wavFilePath);
 
         await File.WriteAllTextAsync(
             transcriptPath,
             responseBody,
             new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
             stoppingToken).ConfigureAwait(false);
+    }
+
+    private static string GetTranscriptPath(string wavFilePath)
+    {
+        var dir = Path.GetDirectoryName(wavFilePath) ?? AppContext.BaseDirectory;
+        var baseName = Path.GetFileNameWithoutExtension(wavFilePath);
+        return Path.Combine(dir, $"{baseName}_transcript.txt");
+    }
+
+    private static bool IsFileLocked(string filePath)
+    {
+        try
+        {
+            using var stream = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.None);
+            return false;
+        }
+        catch (IOException)
+        {
+            return true;
+        }
     }
 
     private static string Truncate(string value, int maxLength) =>

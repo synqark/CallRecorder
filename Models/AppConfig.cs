@@ -6,6 +6,7 @@ public class RecorderConfig
     public int DebounceSeconds { get; set; } = 8;
     public string OutputDirectory { get; set; } = "recordings";
     public bool DeleteAfterUpload { get; set; } = true;
+    public double SilenceRmsThreshold { get; set; } = 0.001;
 
     public string ResolveOutputDirectory() =>
         Path.IsPathRooted(OutputDirectory)

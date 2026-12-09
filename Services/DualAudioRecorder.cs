@@ -49,13 +49,13 @@ public sealed class DualAudioRecorder : IDisposable
         var safeName = SanitizeFileName(_processName);
 
         MicAudioPath = Path.Combine(_outputDirectory, $"{SessionId}_{safeName}_mic.wav");
-        RemoteAudioPath = Path.Combine(_outputDirectory, $"{SessionId}_{safeName}_remote.wav");
+        AppAudioPath = Path.Combine(_outputDirectory, $"{SessionId}_{safeName}_app.wav");
     }
 
     public string SessionId { get; }
     public DateTimeOffset StartedAt { get; }
     public string MicAudioPath { get; }
-    public string RemoteAudioPath { get; }
+    public string AppAudioPath { get; }
 
     public async Task StartAsync(CancellationToken cancellationToken = default)
     {
@@ -94,7 +94,7 @@ public sealed class DualAudioRecorder : IDisposable
             var loopbackFormat = _loopbackCapture.WaveFormat
                 ?? throw new InvalidOperationException("ProcessLoopbackCapture did not initialize WaveFormat.");
 
-            _remoteWriter = new ResamplingWavWriter(RemoteAudioPath, loopbackFormat);
+            _remoteWriter = new ResamplingWavWriter(AppAudioPath, loopbackFormat);
             _loopbackCapture.DataAvailable += OnRemoteDataAvailable;
             _loopbackCapture.RecordingStopped += OnRemoteRecordingStopped;
 
@@ -124,7 +124,7 @@ public sealed class DualAudioRecorder : IDisposable
                     StartedAt,
                     DateTimeOffset.UtcNow,
                     MicAudioPath,
-                    RemoteAudioPath);
+                    AppAudioPath);
             }
             _finalized = true;
         }
@@ -133,11 +133,11 @@ public sealed class DualAudioRecorder : IDisposable
 
         var endedAt = DateTimeOffset.UtcNow;
         _logger.LogInformation(
-            "録音終了: Process={Process}, SessionId={SessionId}, MicPath={MicPath}, RemotePath={RemotePath}",
+            "録音終了: Process={Process}, SessionId={SessionId}, MicPath={MicPath}, AppPath={AppPath}",
             _processName,
             SessionId,
             MicAudioPath,
-            RemoteAudioPath);
+            AppAudioPath);
 
         return new RecordingJob(
             SessionId,
@@ -145,7 +145,7 @@ public sealed class DualAudioRecorder : IDisposable
             StartedAt,
             endedAt,
             MicAudioPath,
-            RemoteAudioPath);
+            AppAudioPath);
     }
 
     public void Dispose()

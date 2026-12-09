@@ -6,4 +6,4 @@ public sealed record RecordingJob(
     DateTimeOffset StartedAt,
     DateTimeOffset EndedAt,
     string MicAudioPath,
-    string RemoteAudioPath);
+    string AppAudioPath);

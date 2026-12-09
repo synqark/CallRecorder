@@ -8,10 +8,13 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <!-- CsWin32でCOM/ポインタ操作を使う場合に必要 -->
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- SHA-256 Git リポジトリで .NET SDK の SourceLink が失敗するのを防ぐ -->
+    <EnableSourceControlManagerQueries>false</EnableSourceControlManagerQueries>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="Microsoft.Extensions.Hosting" Version="8.0.1" />
+    <PackageReference Include="Microsoft.Extensions.Hosting" Version="10.0.5" />
+    <PackageReference Include="Microsoft.Extensions.Http" Version="10.0.5" />
     <PackageReference Include="Microsoft.Windows.CsWin32" Version="0.3.106">
       <PrivateAssets>all</PrivateAssets>
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>

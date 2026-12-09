@@ -1,0 +1,56 @@
+# -----------------------------------------
+# 機密情報・環境固有設定
+# -----------------------------------------
+appsettings.json
+appsettings.*.json
+!appsettings.example.json
+.env
+.env.*
+*.secrets.json
+
+# -----------------------------------------
+# 通話録音・文字起こしデータ・ログ
+# -----------------------------------------
+recordings/
+*.wav
+*.mp3
+*.m4a
+*.flac
+*.ogg
+*.pcm
+*_transcript.txt
+*_transcript.json
+logs/
+*.log
+
+# -----------------------------------------
+# .NET ビルド生成物・パッケージ・テスト結果
+# -----------------------------------------
+[Bb]in/
+[Oo]bj/
+publish/
+out/
+artifacts/
+*.nupkg
+*.snupkg
+packages/
+TestResults/
+*.trx
+*.coverage
+*.coveragexml
+
+# -----------------------------------------
+# IDE・ユーザー固有設定・OS 一時ファイル
+# -----------------------------------------
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store
+*.tmp
+*.bak
